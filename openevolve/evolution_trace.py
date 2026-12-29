@@ -5,20 +5,52 @@ This module provides functionality to log detailed traces of program evolution,
 capturing state-action-reward transitions for RL training and analysis.
 """
 
+import base64
 import json
 import logging
+import math
 import time
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+
+import numpy as np
 
 from openevolve.utils.trace_export_utils import (
     append_trace_jsonl,
     export_traces,
     export_traces_json,
+    load_traces,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _json_safe_artifacts(value: Any) -> Any:
+    """Recursively normalize bytes and numpy payloads inside trace artifacts.
+
+    EvaluationResult.artifacts is Dict[str, Union[str, bytes]] and is passed
+    unchanged to EvolutionTracer.log_trace(), so binary artifacts end up in the
+    trace. json.dump() rejects bytes, which made every JSON/JSONL (and HDF5 dict)
+    export raise TypeError. Use the same {"__bytes__": base64} encoding that the
+    database uses for checkpoints, so the payload stays lossless.
+
+    Evaluators also attach numpy payloads (grids, per-case scores) despite the
+    type hint. Those are not JSON serializable either, and log_trace() swallows
+    the resulting TypeError, silently stopping tracing for the rest of the run.
+    """
+    if isinstance(value, np.generic):
+        return _json_safe_artifacts(value.item())
+    if isinstance(value, np.ndarray):
+        return _json_safe_artifacts(value.tolist())
+    if isinstance(value, bytes):
+        return {"__bytes__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {key: _json_safe_artifacts(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_artifacts(item) for item in value]
+    return value
 
 
 @dataclass
@@ -45,18 +77,33 @@ class EvolutionTrace:
     metadata: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert trace to dictionary format"""
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        """Convert trace to dictionary format, JSON-safe for binary artifacts."""
+        trace = {k: v for k, v in asdict(self).items() if v is not None}
+        if trace.get("artifacts") is not None:
+            trace["artifacts"] = _json_safe_artifacts(trace["artifacts"])
+        return trace
 
     def calculate_improvement(self) -> Dict[str, float]:
         """Calculate improvement deltas between parent and child metrics"""
+        import math
+
         improvement = {}
         for key in self.child_metrics:
             if key in self.parent_metrics:
                 parent_val = self.parent_metrics[key]
                 child_val = self.child_metrics[key]
-                if isinstance(parent_val, (int, float)) and isinstance(child_val, (int, float)):
-                    improvement[key] = child_val - parent_val
+                if (
+                    isinstance(parent_val, (int, float))
+                    and isinstance(child_val, (int, float))
+                    and not isinstance(parent_val, bool)
+                    and not isinstance(child_val, bool)
+                ):
+                    try:
+                        delta = float(child_val) - float(parent_val)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                    if math.isfinite(delta):
+                        improvement[key] = delta
         return improvement
 
 
@@ -73,6 +120,7 @@ class EvolutionTracer:
         buffer_size: int = 10,
         compress: bool = False,
         include_changes_description: bool = True,
+        include_failures: bool = False,
     ):
         """
         Initialize the evolution tracer
@@ -86,12 +134,14 @@ class EvolutionTracer:
             buffer_size: Number of traces to buffer before writing
             compress: Whether to compress output files
             include_changes_description: Whether to include per-program changes descriptions
+            include_failures: Whether to record failed iterations (see log_failure)
         """
         self.enabled = enabled
         self.format = format
         self.include_code = include_code
         self.include_prompts = include_prompts
         self.include_changes_description = include_changes_description
+        self.include_failures = include_failures
         self.compress = compress
         self.buffer_size = buffer_size
 
@@ -121,8 +171,24 @@ class EvolutionTracer:
         # Create parent directory if needed
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        # Failed iterations have no child program, so they go to their own JSONL file rather
+        # than into the trace, whose records (and exports) all describe a parent/child pair
+        name = self.output_path.name.removesuffix(".gz")
+        suffix = ".jsonl.gz" if self.compress else ".jsonl"
+        self.failures_path = self.output_path.with_name(f"{Path(name).stem}_failures{suffix}")
+
         # Initialize buffer for batched writing
         self.buffer: List[EvolutionTrace] = []
+
+        # JSON and HDF5 files are rewritten as a whole on close, so a resumed run has to keep
+        # the traces that are already there. JSONL appends to the file instead.
+        self.previous_traces: List[Dict[str, Any]] = []
+        if format in ("json", "hdf5") and self.output_path.exists():
+            try:
+                loaded, _ = load_traces(self.output_path, format=format)
+                self.previous_traces = _json_safe_artifacts(loaded)
+            except Exception as e:
+                logger.warning(f"Could not read existing traces from {self.output_path}: {e}")
 
         # For JSON format, keep all traces in memory
         if format == "json":
@@ -164,12 +230,12 @@ class EvolutionTracer:
                 timestamp=time.time(),
                 parent_id=parent_program.id,
                 child_id=child_program.id,
-                parent_metrics=parent_program.metrics,
-                child_metrics=child_program.metrics,
+                parent_metrics=deepcopy(parent_program.metrics),
+                child_metrics=deepcopy(child_program.metrics),
                 island_id=island_id,
                 generation=child_program.generation,
-                artifacts=artifacts,
-                metadata=metadata,
+                artifacts=deepcopy(artifacts),
+                metadata=deepcopy(metadata),
             )
 
             # Optionally include code
@@ -179,12 +245,16 @@ class EvolutionTracer:
 
             # Changes descriptions (large-codebase mode)
             if self.include_changes_description:
-                trace.parent_changes_description = getattr(parent_program, "changes_description", None)
-                trace.child_changes_description = getattr(child_program, "changes_description", None)
+                trace.parent_changes_description = getattr(
+                    parent_program, "changes_description", None
+                )
+                trace.child_changes_description = getattr(
+                    child_program, "changes_description", None
+                )
 
             # Optionally include prompts
             if self.include_prompts:
-                trace.prompt = prompt
+                trace.prompt = deepcopy(prompt)
                 trace.llm_response = llm_response
 
             # Calculate improvement
@@ -206,6 +276,44 @@ class EvolutionTracer:
 
         except Exception as e:
             logger.error(f"Error logging evolution trace: {e}")
+
+    def log_failure(
+        self,
+        iteration: int,
+        error: str,
+        parent_id: Optional[str] = None,
+        evolution_mode: Optional[str] = None,
+        prompt: Optional[Dict[str, str]] = None,
+        llm_response: Optional[str] = None,
+        token_usage: Optional[Dict[str, Any]] = None,
+        island_id: Optional[int] = None,
+    ) -> None:
+        """
+        Record an iteration that did not yield a child program, including ones that timed
+        out or whose worker crashed (those have no prompt, response or mode to report)
+
+        Written straight to failures_path (no buffering) when include_failures is set.
+        The prompt and response are kept only when include_prompts is also set.
+        """
+        if not self.enabled or not self.include_failures:
+            return
+
+        record = {
+            "iteration": iteration,
+            "timestamp": time.time(),
+            "error": error,
+            "parent_id": parent_id,
+            "evolution_mode": evolution_mode,
+            "island_id": island_id,
+            "token_usage": token_usage,
+        }
+        if self.include_prompts:
+            record["prompt"] = prompt
+            record["llm_response"] = llm_response
+        try:
+            append_trace_jsonl(record, self.failures_path, compress=self.compress)
+        except Exception as e:
+            logger.error(f"Error logging failed iteration: {e}")
 
     def _update_stats(self, trace: EvolutionTrace):
         """Update running statistics"""
@@ -278,23 +386,26 @@ class EvolutionTracer:
 
         # For JSON and HDF5, write everything at close
         if self.format == "json" and hasattr(self, "json_traces"):
+            all_traces = self.previous_traces + self.json_traces
             metadata = {
                 "created_at": time.time(),
                 "include_code": self.include_code,
                 "include_prompts": self.include_prompts,
                 "include_changes_description": getattr(self, "include_changes_description", True),
-                "total_traces": len(self.json_traces),
+                "total_traces": len(all_traces),
             }
-            export_traces_json(self.json_traces, self.output_path, metadata=metadata)
+            export_traces_json(all_traces, self.output_path, metadata=metadata)
         elif self.format == "hdf5":
             # Export all buffered traces
-            all_traces = getattr(self, "json_traces", self.buffer)
+            all_traces = self.previous_traces + self.buffer
             if all_traces:
                 metadata = {
                     "created_at": time.time(),
                     "include_code": self.include_code,
                     "include_prompts": self.include_prompts,
-                    "include_changes_description": getattr(self, "include_changes_description", True),
+                    "include_changes_description": getattr(
+                        self, "include_changes_description", True
+                    ),
                 }
                 export_traces(all_traces, self.output_path, format="hdf5", metadata=metadata)
 
@@ -405,13 +516,20 @@ def extract_evolution_trace_from_checkpoint(
             trace.parent_code = parent.get("code", "")
             trace.child_code = prog.get("code", "")
 
-        # Add prompts if available and requested
+        # Add prompts if available and requested. Checkpointed programs store them
+        # as {template_key: {"system", "user", "responses"}}; take the template
+        # entry for this iteration.
         if include_prompts:
-            # Check for prompt data in the program
-            if "prompts" in prog:
-                # Prompts might be stored in the program data
-                trace.prompt = prog["prompts"].get("prompt")
-                trace.llm_response = prog["prompts"].get("response")
+            prompts = prog.get("prompts") or {}
+            for prompt_data in prompts.values():
+                if not isinstance(prompt_data, dict):
+                    continue
+                trace.prompt = {
+                    key: prompt_data[key] for key in ("system", "user") if key in prompt_data
+                } or None
+                responses = prompt_data.get("responses") or []
+                trace.llm_response = responses[0] if responses else None
+                break
 
         # Calculate improvement
         trace.improvement_delta = trace.calculate_improvement()
@@ -525,10 +643,18 @@ def extract_full_lineage_traces(
                     if metric in parent["metrics"]:
                         parent_val = parent["metrics"][metric]
                         child_val = child["metrics"][metric]
-                        if isinstance(parent_val, (int, float)) and isinstance(
-                            child_val, (int, float)
+                        if (
+                            isinstance(parent_val, (int, float))
+                            and isinstance(child_val, (int, float))
+                            and not isinstance(parent_val, bool)
+                            and not isinstance(child_val, bool)
                         ):
-                            improvement_deltas[metric] = child_val - parent_val
+                            try:
+                                delta = float(child_val) - float(parent_val)
+                            except (ValueError, TypeError, OverflowError):
+                                continue
+                            if math.isfinite(delta):
+                                improvement_deltas[metric] = delta
 
             improvement = {
                 "step": i,

@@ -1,6 +1,7 @@
 """Tests for the Claude Code CLI LLM backend."""
 
 import asyncio
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -80,6 +81,38 @@ class TestClaudeCodeLLM(unittest.TestCase):
         llm = ClaudeCodeLLM(self._make_cfg(timeout=10, retries=0))
         with self.assertRaises(RuntimeError):
             asyncio.run(llm.generate("test prompt"))
+
+    def test_nonzero_exit_with_stdout_raises(self):
+        llm = ClaudeCodeLLM(self._make_cfg())
+        command = [
+            sys.executable,
+            "-c",
+            "import sys; print('partial output'); "
+            "print('provider failed', file=sys.stderr); sys.exit(7)",
+        ]
+        with self.assertRaisesRegex(RuntimeError, "exited with code 7.*provider failed"):
+            llm._run_cli(command, timeout=5)
+
+    @patch("openevolve.llm.claude_code.subprocess.run")
+    def test_retry_after_failure_with_stdout(self, mock_run):
+        mock_run.side_effect = [
+            MagicMock(returncode=7, stdout="partial output", stderr="transient error"),
+            MagicMock(returncode=0, stdout="complete response", stderr=""),
+        ]
+        llm = ClaudeCodeLLM(self._make_cfg(timeout=10, retries=1, retry_delay=0))
+        result = asyncio.run(llm.generate("test prompt"))
+        self.assertEqual(result, "complete response")
+        self.assertEqual(mock_run.call_count, 2)
+
+    @patch("openevolve.llm.claude_code.subprocess.run")
+    def test_nonzero_exit_with_stdout_exhausts_retries(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=7, stdout="partial output", stderr="persistent error"
+        )
+        llm = ClaudeCodeLLM(self._make_cfg(timeout=10, retries=2, retry_delay=0))
+        with self.assertRaisesRegex(RuntimeError, "exited with code 7"):
+            asyncio.run(llm.generate("test prompt"))
+        self.assertEqual(mock_run.call_count, 3)
 
     @patch("openevolve.llm.claude_code.subprocess.run")
     def test_retry_on_failure(self, mock_run):
@@ -166,6 +199,32 @@ class TestProviderRegistry(unittest.TestCase):
         cfg.cwd = None
         model = _create_model(cfg)
         self.assertIsInstance(model, ClaudeCodeLLM)
+
+
+class TestClaudeCodeBudgetWithRealConfig(unittest.TestCase):
+    """A real LLMModelConfig leaves max_budget_usd as None unless it is set (#515)."""
+
+    def _cmd(self, cfg, **kwargs):
+        with patch("openevolve.llm.claude_code.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            asyncio.run(ClaudeCodeLLM(cfg).generate("prompt", **kwargs))
+        cmd = mock_run.call_args[0][0]
+        return cmd[cmd.index("--max-budget-usd") + 1]
+
+    def _cfg(self, **kwargs):
+        from openevolve.config import LLMModelConfig
+
+        return LLMModelConfig(name="sonnet", timeout=10, retries=0, retry_delay=0, **kwargs)
+
+    def test_omitted_budget_uses_the_documented_default(self):
+        self.assertEqual(self._cmd(self._cfg()), "1.0")
+
+    def test_explicit_budget_is_kept(self):
+        self.assertEqual(self._cmd(self._cfg(max_budget_usd=2.5)), "2.5")
+
+    def test_per_call_budget_overrides_and_none_falls_back(self):
+        self.assertEqual(self._cmd(self._cfg(max_budget_usd=2.5), max_budget_usd=0.25), "0.25")
+        self.assertEqual(self._cmd(self._cfg(max_budget_usd=2.5), max_budget_usd=None), "2.5")
 
 
 if __name__ == "__main__":

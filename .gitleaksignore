@@ -1,0 +1,5 @@
+# Verified synthetic upstream test fixture and prose false positives (not real secrets):
+tests/test_artifacts.py:generic-api-key:343
+examples/alphaevolve_interop/README.md:generic-api-key:572
+befd85556822017e1cefdfc58526e4bab22bcd79:tests/test_artifacts.py:generic-api-key:264
+2fe52b19ef236e81cd51a27df9862d266c742127:examples/alphaevolve_interop/README.md:generic-api-key:201

@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import signal
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -18,14 +19,23 @@ from openevolve.evaluator import Evaluator
 from openevolve.evolution_trace import EvolutionTracer
 from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.population import PopulationStrategy
-from openevolve.process_parallel import ProcessParallelController
+from openevolve.process_parallel import ProcessParallelController, meets_target_score
 from openevolve.prompt.sampler import PromptSampler
 from openevolve.selection import IslandSelector
 from openevolve.utils.code_utils import extract_code_language
 from openevolve.utils.format_utils import format_improvement_safe, format_metrics_safe
-from openevolve.utils.logging_utils import LoggerPrefixFilter
+from openevolve.utils.logging_utils import (
+    LoggerPrefixFilter,
+    RunIsolationFilter,
+    current_run_id,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class EvolutionFailedError(RuntimeError):
+    """Raised when every iteration of a run failed without producing a candidate
+    program, e.g. because the LLM endpoint is unreachable (issue #288)"""
 
 
 class OpenEvolve:
@@ -54,6 +64,9 @@ class OpenEvolve:
         # Load configuration (loaded in main_async)
         self.config = config
         self.island_selector = island_selector
+        # A Config built in code never passes through Config.from_dict, so validate here too
+        self.config.validate_evolution_mode()
+        self.config.resolve_system_message()
 
         # Set up output directory
         self.output_dir = output_dir or os.path.join(
@@ -61,8 +74,17 @@ class OpenEvolve:
         )
         os.makedirs(self.output_dir, exist_ok=True)
 
-        # Set up logging
-        self._setup_logging()
+        # Generate unique run ID to isolate log handlers for concurrent or sequential runs (#295)
+        self.run_id = uuid.uuid4().hex[:8]
+        self._log_handlers: List[logging.Handler] = []
+        self._log_file: Optional[str] = None
+
+        # Set up logging within this run's context so startup logs are captured by this run
+        token = current_run_id.set(self.run_id)
+        try:
+            self._setup_logging()
+        finally:
+            current_run_id.reset(token)
 
         # Manual mode queue lives in <openevolve_output>/manual_tasks_queue
         self._setup_manual_mode_queue()
@@ -101,6 +123,12 @@ class OpenEvolve:
         # Load initial program
         self.initial_program_path = initial_program_path
         self.initial_program_code = self._load_initial_program()
+        if len(self.initial_program_code) > self.config.max_code_length:
+            logger.warning(
+                f"Initial program length ({len(self.initial_program_code)} chars) exceeds "
+                f"config.max_code_length ({self.config.max_code_length}); "
+                "children longer than max_code_length will be rejected pre-evaluation."
+            )
         if not self.config.language:
             self.config.language = extract_code_language(self.initial_program_code)
 
@@ -114,12 +142,49 @@ class OpenEvolve:
             if not self.file_extension.startswith("."):
                 self.file_extension = f".{self.file_extension}"
 
+        # Load per-island initial programs (island 0 always starts from the initial program).
+        # Validate again: a Config built in code never passes through Config.from_dict
+        self.config.database.validate_island_initial_programs()
+        self.island_initial_program_codes: Dict[int, str] = {}
+        for island_idx, seed_path in enumerate(self.config.database.island_initial_programs):
+            if seed_path is None:
+                continue
+            if not os.path.isfile(seed_path):
+                raise FileNotFoundError(
+                    f"database.island_initial_programs[{island_idx}] '{seed_path}' does not exist"
+                )
+            if Path(seed_path).suffix != Path(initial_program_path).suffix:
+                logger.warning(
+                    f"Initial program for island {island_idx} '{seed_path}' has a different "
+                    f"extension than '{initial_program_path}'"
+                )
+            with open(seed_path, "r", encoding="utf-8") as f:
+                seed_code = f.read()
+            if len(seed_code) > self.config.max_code_length:
+                logger.warning(
+                    f"Island {island_idx} initial program length ({len(seed_code)} chars) "
+                    f"exceeds config.max_code_length ({self.config.max_code_length}); "
+                    "children longer than max_code_length will be rejected pre-evaluation."
+                )
+            self.island_initial_program_codes[island_idx] = seed_code
+
         # Set the file_suffix in config (can be overridden in YAML)
         if not hasattr(self.config, "file_suffix") or self.config.file_suffix == ".py":
             self.config.file_suffix = self.file_extension
 
         # Initialize components
-        self.llm_ensemble = LLMEnsemble(self.config.llm.models)
+        if (
+            self.config.llm.adaptive_ensemble is not None
+            and self.config.llm.adaptive_ensemble.is_enabled
+        ):
+            self.llm_ensemble = LLMEnsemble(
+                self.config.llm.models,
+                adaptive_config=self.config.llm.adaptive_ensemble,
+            )
+            self.bandit_scheduler = self.llm_ensemble.bandit_scheduler
+        else:
+            self.llm_ensemble = LLMEnsemble(self.config.llm.models)
+            self.bandit_scheduler = None
         self.llm_evaluator_ensemble = LLMEnsemble(self.config.llm.evaluator_models)
 
         self.prompt_sampler = PromptSampler(self.config.prompt)
@@ -130,7 +195,13 @@ class OpenEvolve:
         if self.config.random_seed is not None:
             self.config.database.random_seed = self.config.random_seed
 
-        self.config.database.novelty_llm = self.llm_ensemble
+        # Keep parent-side novelty checks isolated from the adaptive bandit scheduler
+        # so novelty-judge LLM calls never mutate arm selection counts or bandit RNG,
+        # matching worker-side _worker_novelty_llm (which is also a static ensemble).
+        if self.bandit_scheduler is not None:
+            self.config.database.novelty_llm = LLMEnsemble(self.config.llm.models)
+        else:
+            self.config.database.novelty_llm = self.llm_ensemble
         self.database = ProgramDatabase(
             self.config.database, population_strategy=population_strategy
         )
@@ -144,6 +215,10 @@ class OpenEvolve:
             suffix=Path(self.initial_program_path).suffix,
         )
         self.evaluation_file = evaluation_file
+        if self.config.evaluator.memory_limit_mb and self.config.evaluator.isolation == "none":
+            logger.warning(
+                "evaluator.memory_limit_mb has no effect without evaluator.isolation: process"
+            )
 
         logger.info(f"Initialized OpenEvolve with {initial_program_path}")
 
@@ -161,6 +236,7 @@ class OpenEvolve:
                 format=self.config.evolution_trace.format,
                 include_code=self.config.evolution_trace.include_code,
                 include_prompts=self.config.evolution_trace.include_prompts,
+                include_failures=self.config.evolution_trace.include_failures,
                 enabled=True,
                 buffer_size=self.config.evolution_trace.buffer_size,
                 compress=self.config.evolution_trace.compress,
@@ -173,13 +249,25 @@ class OpenEvolve:
         self.parallel_controller = None
 
     def _setup_logging(self) -> None:
-        """Set up logging"""
+        """Set up per-run logging attached to the 'openevolve' package logger.
+
+        Attaching handlers to the 'openevolve' package logger with propagate=False
+        rather than the global root logger prevents polluting the host application's
+        logging namespace. A RunIsolationFilter ensures that each handler only
+        processes log records generated within this instance's execution context,
+        preventing duplicate console output and cross-written log files when multiple
+        OpenEvolve instances run in parallel (GitHub issue #295).
+        """
         log_dir = self.config.log_dir or os.path.join(self.output_dir, "logs")
         os.makedirs(log_dir, exist_ok=True)
 
-        # Set up root logger
-        root_logger = logging.getLogger()
-        root_logger.setLevel(getattr(logging, self.config.log_level))
+        # Target the 'openevolve' package logger rather than the root logger (#295)
+        pkg_logger = logging.getLogger("openevolve")
+        pkg_logger.setLevel(getattr(logging, self.config.log_level))
+        pkg_logger.propagate = False
+
+        # Per-run isolation filter matching this controller instance's run_id
+        run_filter = RunIsolationFilter(self.run_id)
 
         # Optional prefix for all logger names (issue #290): rewriting
         # record.name at the handler level means every downstream module
@@ -190,13 +278,16 @@ class OpenEvolve:
 
         # Add file handler
         log_file = os.path.join(log_dir, f"openevolve_{time.strftime('%Y%m%d_%H%M%S')}.log")
+        self._log_file = log_file
         file_handler = logging.FileHandler(log_file)
         file_handler.setFormatter(
             logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
         )
+        file_handler.addFilter(run_filter)
         if prefix_filter is not None:
             file_handler.addFilter(prefix_filter)
-        root_logger.addHandler(file_handler)
+        pkg_logger.addHandler(file_handler)
+        self._log_handlers.append(file_handler)
 
         # Add console handler
         console_handler = logging.StreamHandler()
@@ -207,9 +298,42 @@ class OpenEvolve:
             console_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
             console_handler.addFilter(prefix_filter)
         console_handler.setFormatter(logging.Formatter(console_format))
-        root_logger.addHandler(console_handler)
+        console_handler.addFilter(run_filter)
+        pkg_logger.addHandler(console_handler)
+        self._log_handlers.append(console_handler)
 
         logger.info(f"Logging to {log_file}")
+
+    def _cleanup_logging(self) -> None:
+        """Remove and close all logging handlers registered for this instance.
+
+        Detaches handlers from the 'openevolve' package logger and closes their
+        underlying file streams, releasing resources and avoiding file locking contention (#295).
+        """
+        pkg_logger = logging.getLogger("openevolve")
+        for handler in list(getattr(self, "_log_handlers", [])):
+            try:
+                pkg_logger.removeHandler(handler)
+                handler.close()
+            except Exception:
+                pass
+        self._log_handlers = []
+
+    def close(self) -> None:
+        """Release resources including evolution tracer and logging handlers."""
+        if hasattr(self, "evolution_tracer") and self.evolution_tracer:
+            try:
+                self.evolution_tracer.close()
+            except Exception:
+                pass
+        self._cleanup_logging()
+
+    def __del__(self) -> None:
+        """Ensure logging handlers are closed if instance is garbage collected."""
+        try:
+            self._cleanup_logging()
+        except Exception:
+            pass
 
     def _setup_manual_mode_queue(self) -> None:
         """
@@ -242,8 +366,40 @@ class OpenEvolve:
 
     def _load_initial_program(self) -> str:
         """Load the initial program from file"""
-        with open(self.initial_program_path, "r") as f:
+        with open(self.initial_program_path, "r", encoding="utf-8") as f:
             return f.read()
+
+    async def _add_initial_program(
+        self, code: str, iteration: int, target_island: Optional[int] = None
+    ) -> Program:
+        """Evaluate a starting program, add it to the database, and store its artifacts"""
+        program_id = str(uuid.uuid4())
+
+        # Evaluate the initial program
+        metrics = await self.evaluator.evaluate_program(code, program_id)
+
+        program = Program(
+            id=program_id,
+            code=code,
+            changes_description=self.config.prompt.initial_changes_description,
+            language=self.config.language,
+            metrics=metrics,
+            iteration_found=iteration,
+        )
+
+        if self.database.add(program, target_island=target_island) is None:
+            logger.warning(
+                f"Population strategy rejected the initial program for island {target_island}"
+            )
+            return program
+
+        # Check for and store artifacts from initial program
+        artifacts = self.evaluator.get_pending_artifacts(program_id)
+        if artifacts:
+            self.database.store_artifacts(program_id, artifacts)
+            logger.info(f"Stored artifacts for initial program")
+
+        return program
 
     async def run(
         self,
@@ -261,11 +417,40 @@ class OpenEvolve:
 
         Returns:
             Best program found
+
+        Raises:
+            FileNotFoundError: If checkpoint_path is given but does not exist
+            EvolutionFailedError: If iterations ran but none produced a candidate program
         """
-        max_iterations = iterations or self.config.max_iterations
+        # Ensure run_id exists even if instance was created without __init__ (e.g. in tests)
+        if not hasattr(self, "run_id") or not self.run_id:
+            self.run_id = uuid.uuid4().hex[:8]
+        if not hasattr(self, "_log_handlers"):
+            self._log_handlers = []
+
+        # If handlers were cleaned up or never initialized, set up logging for this run
+        if not self._log_handlers:
+            self._setup_logging()
+
+        # Activate this instance's run ID in context so downstream logs are routed to our handlers
+        token = current_run_id.set(self.run_id)
+        try:
+            return await self._run_evolution(iterations, target_score, checkpoint_path)
+        finally:
+            current_run_id.reset(token)
+            self._cleanup_logging()
+
+    async def _run_evolution(
+        self,
+        iterations: Optional[int] = None,
+        target_score: Optional[float] = None,
+        checkpoint_path: Optional[str] = None,
+    ) -> Optional[Program]:
+        """Internal evolution loop execution under active run context."""
+        max_iterations = self.config.max_iterations if iterations is None else iterations
         # Determine starting iteration
         start_iteration = 0
-        if checkpoint_path and os.path.exists(checkpoint_path):
+        if checkpoint_path:
             self._load_checkpoint(checkpoint_path)
             start_iteration = self.database.last_iteration + 1
             logger.info(f"Resuming from checkpoint at iteration {start_iteration}")
@@ -283,29 +468,14 @@ class OpenEvolve:
 
         if should_add_initial:
             logger.info("Adding initial program to database")
-            initial_program_id = str(uuid.uuid4())
-
-            # Evaluate the initial program
-            initial_metrics = await self.evaluator.evaluate_program(
-                self.initial_program_code, initial_program_id
+            initial_program = await self._add_initial_program(
+                self.initial_program_code, start_iteration
             )
+            initial_metrics = initial_program.metrics
 
-            initial_program = Program(
-                id=initial_program_id,
-                code=self.initial_program_code,
-                changes_description=self.config.prompt.initial_changes_description,
-                language=self.config.language,
-                metrics=initial_metrics,
-                iteration_found=start_iteration,
-            )
-
-            self.database.add(initial_program)
-
-            # Check for and store artifacts from initial program
-            initial_artifacts = self.evaluator.get_pending_artifacts(initial_program_id)
-            if initial_artifacts:
-                self.database.store_artifacts(initial_program_id, initial_artifacts)
-                logger.info(f"Stored artifacts for initial program")
+            for island_idx, seed_code in self.island_initial_program_codes.items():
+                logger.info(f"Adding initial program for island {island_idx} to database")
+                await self._add_initial_program(seed_code, start_iteration, island_idx)
 
             # Check if combined_score is present in the metrics
             if "combined_score" not in initial_metrics:
@@ -329,15 +499,33 @@ class OpenEvolve:
                 f"with {len(self.database.programs)} existing programs)"
             )
 
+        if self.config.evaluator.isolation == "process":
+            # From here on the workers evaluate, each with a process of its own
+            self.evaluator.close()
+
         # Initialize improved parallel processing
         try:
+            if target_score is not None:
+                best = self.database.get_best_program()
+                if best is not None and meets_target_score(best.metrics, target_score):
+                    logger.info("Target score %s already reached by %s", target_score, best.id)
+                    self._save_best_program(best)
+                    return best
+
+            parallel_kwargs: Dict[str, Any] = {
+                "file_suffix": self.config.file_suffix,
+                "island_selector": self.island_selector,
+                "log_file": getattr(self, "_log_file", None),
+                "run_id": self.run_id,
+            }
+            if self.bandit_scheduler is not None:
+                parallel_kwargs["bandit_scheduler"] = self.bandit_scheduler
             self.parallel_controller = ProcessParallelController(
                 self.config,
                 self.evaluation_file,
                 self.database,
                 self.evolution_tracer,
-                file_suffix=self.config.file_suffix,
-                island_selector=self.island_selector,
+                **parallel_kwargs,
             )
 
             # Set up signal handlers for graceful shutdown
@@ -354,8 +542,11 @@ class OpenEvolve:
 
                 signal.signal(signal.SIGINT, force_exit_handler)
 
-            signal.signal(signal.SIGINT, signal_handler)
-            signal.signal(signal.SIGTERM, signal_handler)
+            # Library callers can run evolution in a thread pool. Python allows
+            # only the main thread to install process signal handlers.
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGINT, signal_handler)
+                signal.signal(signal.SIGTERM, signal_handler)
 
             self.parallel_controller.start()
 
@@ -374,6 +565,15 @@ class OpenEvolve:
             await self._run_evolution_with_checkpoints(
                 evolution_start, evolution_iterations, target_score
             )
+
+            # A run where nothing was generated must not end looking like a run that
+            # simply found nothing better than the seed (issue #288)
+            if self.parallel_controller.produced_no_candidates:
+                raise EvolutionFailedError(
+                    f"Evolution failed: 0/{self.parallel_controller.completed_iterations} "
+                    f"iterations produced a candidate program. "
+                    f"Last error: {self.parallel_controller.last_iteration_error}"
+                )
 
         finally:
             # Clean up parallel processing resources
@@ -460,6 +660,12 @@ class OpenEvolve:
         # Save the database
         self.database.save(checkpoint_path, iteration)
 
+        # Save adaptive bandit scheduler state when enabled
+        if self.bandit_scheduler is not None:
+            bandit_state_path = os.path.join(checkpoint_path, "bandit_state.json")
+            self.bandit_scheduler.save_state(bandit_state_path)
+            logger.info(f"Saved adaptive bandit state to {bandit_state_path}")
+
         # Save the best program found so far
         best_program = None
         if self.database.best_program_id:
@@ -470,7 +676,7 @@ class OpenEvolve:
         if best_program:
             # Save the best program at this checkpoint
             best_program_path = os.path.join(checkpoint_path, f"best_program{self.file_extension}")
-            with open(best_program_path, "w") as f:
+            with open(best_program_path, "w", encoding="utf-8") as f:
                 f.write(best_program.code)
 
             # Save metrics
@@ -484,7 +690,9 @@ class OpenEvolve:
                         "generation": best_program.generation,
                         "iteration": best_program.iteration_found,
                         "current_iteration": iteration,
-                        "metrics": best_program.metrics,
+                        # Program.to_dict() normalizes numpy metric values, so this
+                        # stays JSON-serializable for Programs added outside the evaluator.
+                        "metrics": best_program.to_dict()["metrics"],
                         "language": best_program.language,
                         "timestamp": best_program.timestamp,
                         "saved_at": time.time(),
@@ -507,7 +715,32 @@ class OpenEvolve:
 
         logger.info(f"Loading checkpoint from {checkpoint_path}")
         self.database.load(checkpoint_path)
+
+        # Restore adaptive bandit scheduler state when present. Old checkpoints
+        # without bandit_state.json load cleanly and start from the configured seed.
+        if self.bandit_scheduler is not None:
+            bandit_state_path = os.path.join(checkpoint_path, "bandit_state.json")
+            if os.path.exists(bandit_state_path):
+                try:
+                    self.bandit_scheduler.load_state(bandit_state_path)
+                except Exception as e:
+                    raise ValueError(
+                        f"Invalid checkpoint bandit state at {bandit_state_path}: {e}"
+                    ) from e
+                logger.info(
+                    f"Loaded adaptive bandit state from {bandit_state_path} "
+                    f"(updates={self.bandit_scheduler.total_updates})"
+                )
+            else:
+                logger.info("Checkpoint has no bandit_state.json; starting adaptive ensemble fresh")
+
         logger.info(f"Checkpoint loaded successfully (iteration {self.database.last_iteration})")
+
+    def get_bandit_stats(self) -> Optional[Dict[str, Any]]:
+        """Return current adaptive bandit scheduler statistics, or None if disabled."""
+        if self.bandit_scheduler is None:
+            return None
+        return self.bandit_scheduler.get_summary()
 
     async def _run_evolution_with_checkpoints(
         self, start_iteration: int, max_iterations: int, target_score: Optional[float]
@@ -524,6 +757,13 @@ class OpenEvolve:
         # Check if shutdown or early stopping was triggered
         if self.parallel_controller.shutdown_event.is_set():
             logger.info("Evolution stopped due to shutdown request")
+            return
+        elif (
+            self.config.max_total_tokens is not None
+            and self.parallel_controller.token_budget_exhausted
+        ):
+            if self.parallel_controller.completed_iterations:
+                self._save_checkpoint(self.parallel_controller.last_processed_iteration)
             return
         elif self.parallel_controller.early_stopping_triggered:
             logger.info("Evolution stopped due to early stopping - saving final checkpoint")
@@ -562,7 +802,7 @@ class OpenEvolve:
         filename = f"best_program{self.file_extension}"
         code_path = os.path.join(best_dir, filename)
 
-        with open(code_path, "w") as f:
+        with open(code_path, "w", encoding="utf-8") as f:
             f.write(program.code)
 
         # Save complete program info including metrics
@@ -577,7 +817,9 @@ class OpenEvolve:
                     "iteration": program.iteration_found,
                     "timestamp": program.timestamp,
                     "parent_id": program.parent_id,
-                    "metrics": program.metrics,
+                    # Program.to_dict() normalizes numpy metric values, so this stays
+                    # JSON-serializable for Programs added outside the evaluator.
+                    "metrics": program.to_dict()["metrics"],
                     "language": program.language,
                     "saved_at": time.time(),
                 },
