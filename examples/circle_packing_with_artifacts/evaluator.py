@@ -29,7 +29,7 @@ def timeout_handler(signum, frame):
 
 def validate_packing(centers, radii):
     """
-    Validate that circles don't overlap and are inside the unit square
+    Validate finite circles with non-negative radii inside the unit square, without overlaps
 
     Args:
         centers: np.array of shape (n, 2) with (x, y) coordinates
@@ -39,14 +39,29 @@ def validate_packing(centers, radii):
         Tuple of (is_valid: bool, validation_details: dict)
     """
     n = centers.shape[0]
+    finite_radii = np.all(np.isfinite(radii))
     validation_details = {
         "total_circles": n,
         "boundary_violations": [],
         "overlaps": [],
-        "min_radius": float(np.min(radii)),
-        "max_radius": float(np.max(radii)),
-        "avg_radius": float(np.mean(radii)),
+        "invalid_values": [],
+        "min_radius": float(np.min(radii)) if finite_radii else None,
+        "max_radius": float(np.max(radii)) if finite_radii else None,
+        "avg_radius": float(np.mean(radii)) if finite_radii else None,
     }
+
+    # NaN can bypass geometric comparisons, so check numeric values first.
+    if not np.all(np.isfinite(centers)):
+        validation_details["invalid_values"].append(
+            "Circle centers must contain only finite values"
+        )
+    if not finite_radii:
+        validation_details["invalid_values"].append("Circle radii must contain only finite values")
+    if np.any(radii < 0):
+        validation_details["invalid_values"].append("Circle radii must be non-negative")
+    if validation_details["invalid_values"]:
+        validation_details["is_valid"] = False
+        return False, validation_details
 
     # Check if circles are inside the unit square
     for i in range(n):
@@ -79,6 +94,62 @@ def validate_packing(centers, radii):
     return is_valid, validation_details
 
 
+def _subprocess_script(program_path, results_path):
+    """
+    Build the runner executed in the child process.
+
+    Paths are inserted with repr(). A quoted Windows path such as
+    'C:\\Users\\...' is not valid Python: \\U starts a unicode escape and the
+    child exits with SyntaxError before the program runs.
+    """
+    program_lit = repr(os.fspath(program_path))
+    results_lit = repr(os.fspath(results_path))
+    return f"""
+import sys
+import numpy as np
+import os
+import pickle
+import traceback
+
+# Add the directory to sys.path
+sys.path.insert(0, os.path.dirname({program_lit}))
+
+# Debugging info
+print(f"Running in subprocess, Python version: {{sys.version}}")
+print("Program path: " + {program_lit})
+
+try:
+    # Import the program
+    spec = __import__('importlib.util').util.spec_from_file_location("program", {program_lit})
+    program = __import__('importlib.util').util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+
+    # Run the packing function
+    print("Calling run_packing()...")
+    centers, radii, sum_radii = program.run_packing()
+    print(f"run_packing() returned successfully: sum_radii = {{sum_radii}}")
+
+    # Save results to a file
+    results = {{
+        'centers': centers,
+        'radii': radii,
+        'sum_radii': sum_radii
+    }}
+
+    with open({results_lit}, 'wb') as f:
+        pickle.dump(results, f)
+    print("Results saved to " + {results_lit})
+
+except Exception as e:
+    # If an error occurs, save the error instead
+    print(f"Error in subprocess: {{str(e)}}")
+    traceback.print_exc()
+    with open({results_lit}, 'wb') as f:
+        pickle.dump({{'error': str(e)}}, f)
+    print("Error saved to " + {results_lit})
+"""
+
+
 def run_with_timeout(program_path, timeout_seconds=20):
     """
     Run the program in a separate process with timeout
@@ -93,55 +164,11 @@ def run_with_timeout(program_path, timeout_seconds=20):
     """
     # Create a temporary file to execute
     with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as temp_file:
-        # Write a script that executes the program and saves results
-        script = f"""
-import sys
-import numpy as np
-import os
-import pickle
-import traceback
-
-# Add the directory to sys.path
-sys.path.insert(0, os.path.dirname('{program_path}'))
-
-# Debugging info
-print(f"Running in subprocess, Python version: {{sys.version}}")
-print(f"Program path: {program_path}")
-
-try:
-    # Import the program
-    spec = __import__('importlib.util').util.spec_from_file_location("program", '{program_path}')
-    program = __import__('importlib.util').util.module_from_spec(spec)
-    spec.loader.exec_module(program)
-    
-    # Run the packing function
-    print("Calling run_packing()...")
-    centers, radii, sum_radii = program.run_packing()
-    print(f"run_packing() returned successfully: sum_radii = {{sum_radii}}")
-
-    # Save results to a file
-    results = {{
-        'centers': centers,
-        'radii': radii,
-        'sum_radii': sum_radii
-    }}
-
-    with open('{temp_file.name}.results', 'wb') as f:
-        pickle.dump(results, f)
-    print(f"Results saved to {temp_file.name}.results")
-    
-except Exception as e:
-    # If an error occurs, save the error instead
-    print(f"Error in subprocess: {{str(e)}}")
-    traceback.print_exc()
-    with open('{temp_file.name}.results', 'wb') as f:
-        pickle.dump({{'error': str(e)}}, f)
-    print(f"Error saved to {temp_file.name}.results")
-"""
-        temp_file.write(script.encode())
         temp_file_path = temp_file.name
-
-    results_path = f"{temp_file_path}.results"
+        results_path = f"{temp_file_path}.results"
+        # Write a script that executes the program and saves results
+        script = _subprocess_script(program_path, results_path)
+        temp_file.write(script.encode())
 
     try:
         # Run the script with timeout
@@ -291,11 +318,18 @@ def evaluate(program_path):
         artifacts = {
             "execution_time": f"{eval_time:.2f}s",
             "packing_summary": f"Sum of radii: {sum_radii:.6f}/{TARGET_VALUE} = {target_ratio:.4f}",
-            "validation_report": f"Valid: {valid}, Violations: {len(validation_details.get('boundary_violations', []))} boundary, {len(validation_details.get('overlaps', []))} overlaps",
+            "validation_report": (
+                f"Valid: {valid}, Violations: "
+                f"{len(validation_details.get('boundary_violations', []))} boundary, "
+                f"{len(validation_details.get('overlaps', []))} overlaps, "
+                f"{len(validation_details.get('invalid_values', []))} invalid values"
+            ),
         }
 
         # Add validation details if there are issues
         if not valid:
+            if validation_details.get("invalid_values"):
+                artifacts["invalid_values"] = "\n".join(validation_details["invalid_values"])
             if validation_details.get("boundary_violations"):
                 artifacts["boundary_violations"] = "\n".join(
                     validation_details["boundary_violations"]
@@ -435,9 +469,14 @@ def evaluate_stage1(program_path):
             # Add validation issues if any
             if not valid:
                 artifacts["stderr"] = (
-                    f"Validation failed: {len(validation_details.get('boundary_violations', []))} boundary violations, {len(validation_details.get('overlaps', []))} overlaps"
+                    "Validation failed: "
+                    f"{len(validation_details.get('boundary_violations', []))} boundary violations, "
+                    f"{len(validation_details.get('overlaps', []))} overlaps, "
+                    f"{len(validation_details.get('invalid_values', []))} invalid values"
                 )
                 artifacts["failure_stage"] = "stage1_geometric_validation"
+                if validation_details.get("invalid_values"):
+                    artifacts["invalid_values"] = "\n".join(validation_details["invalid_values"])
                 if validation_details.get("boundary_violations"):
                     artifacts["boundary_issues"] = validation_details["boundary_violations"][
                         0
